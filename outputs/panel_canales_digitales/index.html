@@ -96,6 +96,10 @@ tbody tr:hover td{background:#fbfdff}tbody tr:hover td:first-child{background:#f
 @media(max-width:1300px){.quick-actions{grid-template-columns:repeat(3,minmax(160px,1fr))}.status-head{grid-template-columns:1fr auto}.refresh{grid-column:1/-1;text-align:left}.health-strip{grid-template-columns:66px 1fr}.channel-summary{grid-column:1/-1;margin-left:0}}
 @media(max-width:1100px){.top-inner{align-items:stretch;flex-direction:column}.filters{grid-template-columns:1fr 1fr}.search{grid-column:1/-1}.kpis{grid-template-columns:repeat(2,1fr)}.quick-actions{grid-template-columns:1fr}.table-wrap{max-height:none}.priority-strip{max-width:none}}
 @media(max-width:640px){.wrap{padding:12px}.top-inner{padding:12px}.brand{min-width:0}.brand-logo{width:42px;height:42px}.filters{grid-template-columns:1fr}.kpis{grid-template-columns:1fr}.status-head{grid-template-columns:1fr}table{min-width:900px}.article{min-width:280px}}
+
+.cutoff-message{margin:0 0 12px;padding:8px 12px;border:1px solid #b9d2e3;border-radius:6px;color:#123b54;background:#f2f8fb;font-size:13px;overflow-wrap:anywhere}
+.cutoff-message[data-status=expired],.cutoff-message[data-status=unknown]{background:#fff1ef;color:#8b241b;border-color:#efb5af}
+.cutoff-message[data-status=partial]{background:#fff7e5;color:#784600;border-color:#efcf89}
 </style>
 </head>
 <body>
@@ -135,6 +139,7 @@ tbody tr:hover td{background:#fbfdff}tbody tr:hover td:first-child{background:#f
   <main class="wrap">
     <section class="hero">
       <div class="status-panel">
+        <p class="cutoff-message" id="cutoffMessage" role="status">Verificando vigencia del corte...</p>
         <div class="status-head">
           <div class="status-title">Situacion actual<span id="focusText">Prioridad: revisar publicaciones con stock informado y saldo real cero.</span></div>
           <div class="priority-strip" id="priorityStrip"><span><b>Prioridad:</b> Cargando situacion de stock y canales...</span><span>&rsaquo;</span></div>
@@ -223,6 +228,7 @@ tbody tr:hover td{background:#fbfdff}tbody tr:hover td:first-child{background:#f
 
 <script>
 const APP_SCRIPT_DATA_URL="";
+const CORTE_EMBEBIDO="";
 const PRODUCT_IMAGE_BASE="assets/productos";
 const state={rows:[],filtered:[],imageMap:{},sort:{key:"",dir:1}};
 const $=id=>document.getElementById(id);
@@ -237,13 +243,94 @@ const labels={
   CANAL_MAYOR_A_TANGO:"Canal mayor a TANGO",
   CANAL_SIN_STOCK:"Canal sin stock",
   SIN_CANAL_DIGITAL:"Sin canal digital",
+  PRESTA_NO_VERIFICADO:"PrestaShop sin verificar",
+  PRESTA_NO_VENDIBLE:"No vendible en PrestaShop",
   OK:"OK"
 };
-function parseCsv(text){
-  const lines=text.replace(/^\uFEFF/,"").split(/\r?\n/).filter(Boolean);
-  const split=line=>{const out=[];let cur="",q=false;for(let i=0;i<line.length;i++){const ch=line[i];if(ch==='"'&&line[i+1]==='"'){cur+='"';i++}else if(ch==='"'){q=!q}else if(ch===";"&&!q){out.push(cur);cur=""}else cur+=ch}out.push(cur);return out};
-  const head=split(lines.shift());
-  return lines.map(l=>Object.fromEntries(split(l).map((v,i)=>[head[i],v])));
+const CORTE_MAX_MS = 60 * 60 * 1000;
+
+function parseCsv(text) {
+  const records = [];
+  let row = [], cell = "", mode = 0;
+  const field = () => { row.push(cell); cell = ""; mode = 0; };
+  const record = () => { field(); if (row.length > 1 || row[0]) records.push(row); row = []; };
+  for (let i = text.charCodeAt(0) === 0xfeff ? 1 : 0; i < text.length; i++) {
+    const c = text[i];
+    if (mode === 1) {
+      if (c !== '"') cell += c;
+      else if (text[i + 1] === '"') { cell += c; i++; }
+      else mode = 2;
+    } else if (c === ";") field();
+    else if (c === "\r" || c === "\n") {
+      if (c === "\r" && text[i + 1] === "\n") i++;
+      record();
+    } else if (c === '"' && mode === 0 && !cell) mode = 1;
+    else if (mode === 2 || c === '"') throw new Error("Campo CSV invalido");
+    else cell += c;
+  }
+  if (mode === 1) throw new Error("CSV truncado");
+  record();
+  const head = records.shift();
+  if (!head?.includes("COD_ARTICU") || new Set(head).size !== head.length ||
+      records.some(fields => fields.length !== head.length)) throw new Error("Formato CSV invalido");
+  return records.map(fields => Object.fromEntries(head.map((key, i) => [key, fields[i]])));
+}
+
+function cutoffEpoch(row) {
+  const utc = row.Fecha_Exportacion_UTC;
+  const date = utc || row.Fecha_Exportacion;
+  const match = (utc
+    ? /^(\d{4}-\d\d-\d\d)T(\d\d:\d\d:\d\d)(?:\.(\d{1,7}))?(?:Z|\+00:00)$/
+    : /^(\d{4}-\d\d-\d\d)[ T](\d\d:\d\d:\d\d)$/).exec(date ?? "");
+  if (!match) return NaN;
+  const instant = match[1] + "T" + match[2] + "." + (match[3] || "").padEnd(3, "0").slice(0, 3);
+  const check = Date.parse(instant + "Z");
+  if (!Number.isFinite(check) || new Date(check).toISOString().slice(0, 23) !== instant) return NaN;
+  return check + (utc ? 0 : 3 * 60 * 60 * 1000);
+}
+
+function inspectCutoff(rows) {
+  if (!rows.length) return { invalid: true };
+  const instant = cutoffEpoch(rows[0]);
+  if (!Number.isFinite(instant) || rows.some(row => cutoffEpoch(row) !== instant)) return { invalid: true };
+  return {
+    instant,
+    unverified: rows.filter(r => r.Fuente_Saldo_Prestashop === "NO_VERIFICADO").length,
+    partial: rows.some(r => r.Cobertura_Corte === "PARTIAL"),
+    preview: rows.some(r => r.Estado_Corte === "PRUEBA")
+  };
+}
+
+function cutoffStatus(info, now = Date.now()) {
+  if (!info || info.invalid || info.instant - now > 5 * 60 * 1000) return "unknown";
+  if (now - info.instant >= CORTE_MAX_MS) return "expired";
+  return info.partial || info.unverified ? "partial" : "fresh";
+}
+
+function renderCutoff() {
+  const el = $("cutoffMessage");
+  const status = cutoffStatus(state.cutoff);
+  const info = state.cutoff || {};
+  const stamp = Number.isFinite(info.instant)
+    ? new Intl.DateTimeFormat("es-AR", {timeZone: "America/Argentina/Buenos_Aires", dateStyle:"short", timeStyle:"medium"}).format(info.instant)
+    : "";
+  const detail = status === "expired" ? "Corte vencido: los saldos y las alertas son historicos."
+    : status === "unknown" ? "Vigencia no verificable: no usar estos datos como stock actual."
+    : status === "partial" ? "Cobertura parcial: no todos los saldos de PrestaShop estan verificados."
+    : "Corte vigente.";
+  const historical = status === "expired" || status === "unknown";
+  const previous = state.historical;
+  state.historical = historical;
+  el.dataset.status = status;
+  const message = [
+    info.preview || CORTE_EMBEBIDO ? "Vista de prueba, sin publicar." : "",
+    detail,
+    info.unverified ? int(info.unverified) + " publicaciones de PrestaShop sin verificar." : ""
+  ].filter(Boolean).join(" ");
+  if (el.textContent !== message) el.textContent = message;
+  $("stamp").textContent = stamp ? "Ultima exportacion: " + stamp : "Sin fecha de exportacion verificable";
+  $("refreshText").textContent = stamp;
+  return previous !== historical;
 }
 function getDataUrl(){
   const params=new URLSearchParams(location.search);
@@ -263,6 +350,7 @@ function loadJsonp(url){
   });
 }
 function badgeEstado(e){
+  if(state.historical)return `<span class="badge neutral" title="Dato historico">${esc(labels[e]||e)}</span>`;
   const cls=e==="OK"?"good":e==="QUIEBRE"?"bad":e==="SALDO_NEGATIVO"?"bad":e==="COBERTURA_BAJA"?"warn":e==="CANAL_MAYOR_A_TANGO"?"warn":e==="CANAL_SIN_STOCK"?"info":"neutral";
   return `<span class="badge ${cls}">${esc(labels[e]||e)}</span>`;
 }
@@ -378,14 +466,10 @@ function render(){
   $("healthDonut").style.cssText=`--q:${a1}deg;--n:${a2}deg;--c:${a3}deg;--d:${a4}deg;--s:${a5}deg`;
   $("donutTotal").textContent=int(q+neg+cb+dm+ss+ok);
   $("healthLegend").innerHTML=[
-    ["#dc2626",q,"Quiebre"],["#991b1b",neg,"Saldo negativo"],["#f59e0b",cb,"Cobertura baja"],["#7c3aed",dm,"Canal > TANGO"],["#0ea5e9",ss,"Sin stock"],["#22c55e",ok,"OK"]
+    ["#dc2626",q,"Quiebre"],["#991b1b",neg,"Saldo negativo"],["#f59e0b",cb,"Cobertura baja"],["#7c3aed",dm,"Canal > TANGO"],["#0ea5e9",ss,"Sin stock"],[state.historical?"#64748b":"#22c55e",ok,state.historical?"OK historico":"OK"]
   ].map(x=>`<span class="legend-item"><i class="legend-dot" style="--dot:${x[0]}"></i><b>${int(x[1])}</b>${x[2]}</span>`).join("");
 
-  const first=state.rows[0];
-  if(first?.Fecha_Exportacion){
-    $("stamp").textContent=`Ultima exportacion: ${first.Fecha_Exportacion}`;
-    $("refreshText").textContent=first.Fecha_Exportacion;
-  }
+  renderCutoff();
   const quiebre=countWhere(r=>r.Estado_Monitoreo==="QUIEBRE");
   const negativo=countWhere(r=>r.Estado_Monitoreo==="SALDO_NEGATIVO");
   const cobertura=countWhere(r=>r.Estado_Monitoreo==="COBERTURA_BAJA");
@@ -393,11 +477,20 @@ function render(){
   $("focusText").textContent=quiebre ? `Prioridad: ${int(quiebre)} articulos con posible quiebre de stock.` : negativo ? `Prioridad: ${int(negativo)} articulos con saldos negativos.` : cobertura ? `Prioridad: ${int(cobertura)} articulos con menos de 7 dias de cobertura.` : dif ? `Prioridad: ${int(dif)} diferencias de saldo entre canal y TANGO.` : "Sin alertas criticas en la vista actual.";
   $("priorityStrip").innerHTML=quiebre ? `<span><b>Prioridad:</b> ${int(quiebre)} articulos con posible quiebre de stock.</span><span>&rsaquo;</span>` : negativo ? `<span><b>Prioridad:</b> ${int(negativo)} articulos con saldos negativos.</span><span>&rsaquo;</span>` : cobertura ? `<span><b>Prioridad:</b> ${int(cobertura)} articulos con menos de 7 dias de cobertura.</span><span>&rsaquo;</span>` : dif ? `<span><b>Prioridad:</b> ${int(dif)} diferencias de saldo entre canal y TANGO.</span><span>&rsaquo;</span>` : `<span><b>Prioridad:</b> Sin alertas criticas en la vista actual.</span><span>&rsaquo;</span>`;
 
+  if(state.historical){
+    $("focusText").textContent="Resultados historicos del ultimo corte.";
+    $("priorityStrip").textContent="Las alertas de esta vista no reflejan el stock actual.";
+  }else if(cutoffStatus(state.cutoff)==="partial" && !(quiebre || negativo || cobertura || dif)){
+    $("focusText").textContent="Sin alertas criticas entre los datos verificados.";
+    $("priorityStrip").textContent="La cobertura del corte es parcial.";
+  }
   if(!rows.length){$("rows").innerHTML=`<tr><td colspan="24" class="empty">Sin datos para el filtro actual</td></tr>`;return}
   $("rows").innerHTML=rows.slice(0,1000).map(r=>{
     const dp=num(r.Dif_Prestashop_vs_Real), db=num(r.Dif_BNA_vs_Producteca), real=num(r.Saldo_Real), saldoBna=num(r.Saldo_BNA);
     const cd=num(r.Stock_Disponible_CD), ca=num(r.Stock_Disponible_CA), colch=num(r.Stock_Disponible_50), compCd=num(r.Stock_Comprometido_CD), compCa=num(r.Stock_Comprometido_CA), compColch=num(r.Stock_Comprometido_50), compTotal=num(r.Stock_Comprometido_Total), ventas30=num(r.Ventas_Ultimos_30_Dias), rot=num(r.Rotacion_Diaria), cobertura=num(r.Dias_Cobertura);
     const psOld=num(r.Prestashop_Desactualizado)===1, psDias=num(r.Dias_Sin_Actualizar_Prestashop), psApi=r.Fuente_Saldo_Prestashop==="PRESTASHOP_API";
+    const psUnknown=r.Fuente_Saldo_Prestashop==="NO_VERIFICADO";
+    const psAbsent=psUnknown||r.Fuente_Saldo_Prestashop==="SIN_PUBLICACION";
     const channels=`<div class="chan">
       <span class="channel-pill chemes ${num(r.Publicado_Prestashop)?"on":""}" title="Prestashop / Chemes Web"><img src="assets/canales/chemes-web.png" alt="Prestashop"></span>
       <span class="channel-pill producteca ${hasProductecaData(r)?"on":""}" title="BNA Producteca: saldo calculado por regla CD + SV"><img src="assets/canales/producteca.png" alt="BNA Producteca"></span>
@@ -428,11 +521,11 @@ function render(){
       <td>${int(ventas30)}</td>
       <td>${rot.toLocaleString("es-AR",{maximumFractionDigits:2})}</td>
       <td class="diff ${ventas30>0&&cobertura<=7?"warntext":""}">${ventas30>0?int(cobertura)+" dias":"-"}</td>
-      <td>${int(r.Saldo_Prestashop)}</td>
+      <td>${psAbsent?"&mdash;":int(r.Saldo_Prestashop)}</td>
       <td class="stock ${saldoBna<=0?"zero":""}" title="Regla Producteca: CD + SV sucursal 100, neto de comprometido">${int(saldoBna)}</td>
-      <td class="diff ${dp>0?"badtext":dp<0?"warntext":""}">${int(dp)}</td>
+      <td class="diff ${dp>0?"badtext":dp<0?"warntext":""}">${psAbsent?"&mdash;":int(dp)}</td>
       <td class="diff ${db>0?"badtext":db<0?"warntext":""}">${int(db)}</td>
-      <td class="diff ${psOld?"warntext":""}" title="${esc(psApi?`API: ${r.Fecha_Consulta_Prestashop_Live||"-"} | NEXO: ${r.Fecha_Prestashop||"-"}`:(r.Fecha_Prestashop||"-"))}">${num(r.Publicado_Prestashop)?(psApi?"API":(psOld?`${int(psDias)} dias`:"OK")):"-"}</td>
+      <td class="diff ${psOld?"warntext":""}" title="${esc(psApi?`API: ${r.Fecha_Consulta_Prestashop_Live||"-"} | NEXO: ${r.Fecha_Prestashop||"-"}`:(r.Fecha_Prestashop||"-"))}">${num(r.Publicado_Prestashop)?(psUnknown?"Sin verificar":psApi?"API":(psOld?`${int(psDias)} dias`:"OK")):"-"}</td>
       <td class="money">${money(r.Precio_Lista_20_Web)}</td>
       <td class="money">${money(r.Precio_Lista_500_BNA_18CSI)}</td>
       <td class="money optional">${money(r.Precio_Lista_501_BNA_EFICI)}</td>
@@ -443,6 +536,12 @@ function render(){
 }
 async function boot(){
   try{
+    if(CORTE_EMBEBIDO){
+      state.rows=parseCsv(new TextDecoder("utf-8",{fatal:true}).decode(Uint8Array.from(atob(CORTE_EMBEBIDO), c=>c.charCodeAt(0))));
+      state.cutoff=inspectCutoff(state.rows);
+      apply();
+      return;
+    }
     try{
       const imgRes=await fetch("assets/productos_manifest.json",{cache:"no-store"});
       if(imgRes.ok)state.imageMap=await imgRes.json();
@@ -457,10 +556,14 @@ async function boot(){
       csv=await res.text();
     }
     state.rows=parseCsv(csv);
+    state.cutoff=inspectCutoff(state.rows);
     apply();
   }catch(e){
     $("rows").innerHTML=`<tr><td colspan="24" class="empty">No se pudo leer la fuente de datos configurada</td></tr>`;
     $("resultText").textContent="CSV no disponible";
+    renderCutoff();
+    $("focusText").textContent="Fuente de datos no disponible.";
+    $("priorityStrip").textContent="No hay un corte para mostrar.";
   }
 }
 ["q","estado","canal"].forEach(id=>$(id).addEventListener("input",apply));
@@ -475,6 +578,7 @@ $("compact").addEventListener("change",e=>$("tablePanel").classList.toggle("comp
 $("exportExcel").addEventListener("click",exportExcel);
 $("tablePanel").classList.add("compact");
 boot();
+setInterval(()=>{if(renderCutoff() && state.rows.length)render()}, 15000);
 </script>
 </body>
 </html>
