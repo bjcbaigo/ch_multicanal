@@ -100,6 +100,9 @@ tbody tr:hover td{background:#fbfdff}tbody tr:hover td:first-child{background:#f
 .cutoff-message{margin:0 0 12px;padding:8px 12px;border:1px solid #b9d2e3;border-radius:6px;color:#123b54;background:#f2f8fb;font-size:13px;overflow-wrap:anywhere}
 .cutoff-message[data-status=expired],.cutoff-message[data-status=unknown]{background:#fff1ef;color:#8b241b;border-color:#efb5af}
 .cutoff-message[data-status=partial]{background:#fff7e5;color:#784600;border-color:#efcf89}
+.row-alerts{display:flex;flex-direction:column;align-items:flex-start;gap:4px}
+.row-alerts .badge{max-width:17em;white-space:normal;overflow-wrap:anywhere}
+.presta-gap-count{margin:4px 0 0;font-size:12px;color:var(--muted)}
 </style>
 </head>
 <body>
@@ -119,6 +122,7 @@ tbody tr:hover td{background:#fbfdff}tbody tr:hover td:first-child{background:#f
         <select class="select" id="estado">
           <option value="">Todos los estados</option>
           <option>QUIEBRE</option>
+          <option value="PRESTA_BOLSA_CERO">PrestaShop sin bolsa web</option>
           <option>SALDO_NEGATIVO</option>
           <option>COBERTURA_BAJA</option>
           <option>CANAL_MAYOR_A_TANGO</option>
@@ -180,7 +184,7 @@ tbody tr:hover td{background:#fbfdff}tbody tr:hover td:first-child{background:#f
           <div class="donut" id="healthDonut" style="--q:0deg;--n:0deg;--c:0deg;--d:0deg;--s:0deg">
             <div class="donut-center"><b id="donutTotal">-</b><span>totales</span></div>
           </div>
-          <div class="health-legend" id="healthLegend"></div>
+          <div><div class="health-legend" id="healthLegend"></div><p id="prestaGapCount" class="presta-gap-count" hidden></p></div>
           <div class="channel-summary" aria-label="Canales publicados">
             <span class="channel-count"><span class="channel-logo chemes"><img src="assets/canales/chemes-web.png" alt="Prestashop"></span><b id="cPresta">-</b>Prestashop</span>
             <span class="channel-count"><span class="channel-logo"><img src="assets/canales/producteca.png" alt="BNA Producteca"></span><b id="cBna">-</b>BNA</span>
@@ -248,6 +252,33 @@ const labels={
   OK:"OK"
 };
 const CORTE_MAX_MS = 60 * 60 * 1000;
+const PRESTA_BOLSA_CERO = "PRESTA_BOLSA_CERO";
+const PRESTA_BOLSA_CERO_LABEL = "PrestaShop con stock / bolsa web sin disponibilidad";
+
+function prestaBolsaCero(row) {
+  const live = String(row.Saldo_Prestashop_Live ?? "").trim();
+  const bolsa = String(row.Saldo_Real ?? "").trim();
+  return row.Fuente_Saldo_Prestashop === "PRESTASHOP_API" &&
+    row.Publicado_Prestashop === "1" && row.Activo_Prestashop_Live === "1" &&
+    row.Disponible_Pedido_Prestashop_Live === "1" &&
+    /^-?\d+$/.test(live) && Number(live) > 0 &&
+    /^-?\d+(?:[.,]\d+)?$/.test(bolsa) && Number(bolsa.replace(",", ".")) <= 0;
+}
+
+function matchesEstado(row, estado) {
+  if (!estado) return true;
+  if (estado === PRESTA_BOLSA_CERO) return prestaBolsaCero(row);
+  return row.Estado_Monitoreo === estado || (estado === "QUIEBRE" && prestaBolsaCero(row));
+}
+
+function rowAlerts(row) {
+  const primary = badgeEstado(row.Estado_Monitoreo);
+  if (!prestaBolsaCero(row)) return primary;
+  const tone = state.historical ? "neutral" : "bad";
+  const title = state.historical ? ' title="Dato historico"' : "";
+  return '<div class="row-alerts">' + primary +
+    '<span class="badge ' + tone + '"' + title + '>' + PRESTA_BOLSA_CERO_LABEL + '</span></div>';
+}
 
 function parseCsv(text) {
   const records = [];
@@ -380,7 +411,7 @@ function apply(){
   state.filtered=state.rows.filter(r=>{
     const txt=[r.COD_ARTICU,r.Descripcion,r.Familia,r.Grupo,r.Codigo_Barra].join(" ").toLowerCase();
     if(q&&!txt.includes(q))return false;
-    if(estado&&r.Estado_Monitoreo!==estado)return false;
+    if(!matchesEstado(r,estado))return false;
     if(canal==="prestashop"&&num(r.Publicado_Prestashop)!==1)return false;
     if(canal==="bna"&&!hasProductecaData(r))return false;
     if(canal==="ml"&&num(r.Publicado_MercadoLibre)!==1)return false;
@@ -409,7 +440,7 @@ function excelCell(v){return esc(v??"")}
 function exportExcel(){
   const cols=[
     ["COD_ARTICU","Codigo"],["Descripcion","Descripcion"],["Familia","Familia"],["Grupo","Grupo"],
-    ["Estado_Monitoreo","Estado"],["Publicado_Prestashop","Publicado Presta"],["Saldo_Prestashop","Saldo Presta"],
+    ["Estado_Monitoreo","Estado"],[PRESTA_BOLSA_CERO,PRESTA_BOLSA_CERO_LABEL],["Publicado_Prestashop","Publicado Presta"],["Saldo_Prestashop","Saldo Presta"],
     ["Saldo_Prestashop_Live","Saldo Presta API"],["Saldo_Prestashop_Nexo","Saldo Presta NEXO"],["Fuente_Saldo_Prestashop","Fuente Presta"],
     ["Fecha_Consulta_Prestashop_Live","Consulta Presta API"],["Fecha_Prestashop","Fecha Presta NEXO"],["Dias_Sin_Actualizar_Prestashop","Dias sin act. Presta"],
     ["Prestashop_Desactualizado","Presta desactualizado"],["Publicado_BNA","Publicado BNA"],
@@ -427,7 +458,7 @@ function exportExcel(){
   ];
   const rows=state.filtered.length?state.filtered:state.rows;
   const head=cols.map(c=>`<th>${excelCell(c[1])}</th>`).join("");
-  const body=rows.map(r=>`<tr>${cols.map(c=>`<td>${excelCell(r[c[0]])}</td>`).join("")}</tr>`).join("");
+  const body=rows.map(r=>`<tr>${cols.map(c=>`<td>${excelCell(c[0]===PRESTA_BOLSA_CERO?(prestaBolsaCero(r)?"Si":""):r[c[0]])}</td>`).join("")}</tr>`).join("");
   const html=`<!doctype html><html><head><meta charset="utf-8"></head><body><table border="1"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></body></html>`;
   const blob=new Blob([html],{type:"application/vnd.ms-excel;charset=utf-8"});
   const url=URL.createObjectURL(blob);
@@ -445,7 +476,7 @@ function render(){
   $("kTotal").textContent=int(total);
   $("kPresta").textContent=int(countWhere(r=>num(r.Publicado_Prestashop)===1));
   $("kBna").textContent=int(countWhere(hasProductecaData));
-  $("kQuiebre").textContent=int(countWhere(r=>r.Estado_Monitoreo==="QUIEBRE"));
+  $("kQuiebre").textContent=int(countWhere(r=>matchesEstado(r,"QUIEBRE")));
   $("kCobertura").textContent=int(countWhere(r=>r.Estado_Monitoreo==="COBERTURA_BAJA"));
   $("kDif").textContent=int(countWhere(r=>r.Estado_Monitoreo==="CANAL_MAYOR_A_TANGO"));
   $("cPresta").textContent=int(countWhere(r=>num(r.Publicado_Prestashop)===1));
@@ -470,13 +501,18 @@ function render(){
   ].map(x=>`<span class="legend-item"><i class="legend-dot" style="--dot:${x[0]}"></i><b>${int(x[1])}</b>${x[2]}</span>`).join("");
 
   renderCutoff();
-  const quiebre=countWhere(r=>r.Estado_Monitoreo==="QUIEBRE");
+  const quiebre=countWhere(r=>matchesEstado(r,"QUIEBRE"));
   const negativo=countWhere(r=>r.Estado_Monitoreo==="SALDO_NEGATIVO");
   const cobertura=countWhere(r=>r.Estado_Monitoreo==="COBERTURA_BAJA");
   const dif=countWhere(r=>r.Estado_Monitoreo==="CANAL_MAYOR_A_TANGO");
   $("focusText").textContent=quiebre ? `Prioridad: ${int(quiebre)} articulos con posible quiebre de stock.` : negativo ? `Prioridad: ${int(negativo)} articulos con saldos negativos.` : cobertura ? `Prioridad: ${int(cobertura)} articulos con menos de 7 dias de cobertura.` : dif ? `Prioridad: ${int(dif)} diferencias de saldo entre canal y TANGO.` : "Sin alertas criticas en la vista actual.";
   $("priorityStrip").innerHTML=quiebre ? `<span><b>Prioridad:</b> ${int(quiebre)} articulos con posible quiebre de stock.</span><span>&rsaquo;</span>` : negativo ? `<span><b>Prioridad:</b> ${int(negativo)} articulos con saldos negativos.</span><span>&rsaquo;</span>` : cobertura ? `<span><b>Prioridad:</b> ${int(cobertura)} articulos con menos de 7 dias de cobertura.</span><span>&rsaquo;</span>` : dif ? `<span><b>Prioridad:</b> ${int(dif)} diferencias de saldo entre canal y TANGO.</span><span>&rsaquo;</span>` : `<span><b>Prioridad:</b> Sin alertas criticas en la vista actual.</span><span>&rsaquo;</span>`;
 
+  const prestaGaps=visibleCountWhere(rows,prestaBolsaCero);
+  $("prestaGapCount").hidden=!prestaGaps;
+  $("prestaGapCount").textContent=prestaGaps
+    ? PRESTA_BOLSA_CERO_LABEL + ": " + int(prestaGaps) + (state.historical?" (corte historico)":"")
+    : "";
   if(state.historical){
     $("focusText").textContent="Resultados historicos del ultimo corte.";
     $("priorityStrip").textContent="Las alertas de esta vista no reflejan el stock actual.";
@@ -508,7 +544,7 @@ function render(){
           </div>
         </div>
       </td>
-      <td>${badgeEstado(r.Estado_Monitoreo)}</td>
+      <td>${rowAlerts(r)}</td>
       <td>${channels}</td>
       <td class="stock ${cd<=0?"zero":""}">${int(cd)}</td>
       <td>${int(compCd)}</td>
